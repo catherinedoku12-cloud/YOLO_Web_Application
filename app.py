@@ -84,7 +84,7 @@ def index():
 
             predictions = yolo_model.predict(
                 source=upload_path,
-                conf=0.25,
+                conf=0.50,
                 imgsz=416,
                 device="cpu",
                 verbose=False
