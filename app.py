@@ -1,11 +1,28 @@
 
 import os
 import uuid
+import gc
+
+# Limit CPU thread usage before importing PyTorch
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
 from flask import Flask, render_template, request, url_for
 from werkzeug.utils import secure_filename
+from PIL import Image, ImageOps
+
+import torch
+
+torch.set_num_threads(1)
+
+try:
+    torch.set_num_interop_threads(1)
+except RuntimeError:
+    pass
+
 from ultralytics import YOLO
-from PIL import Image
 
 app = Flask(__name__)
 
@@ -21,14 +38,18 @@ MODEL_PATH = os.path.join(BASE_DIR, "models", "best.pt")
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(RESULT_FOLDER, exist_ok=True)
 
-# Load your trained YOLO model
+# Load the model only when detection is requested
 model = None
+
 
 def get_model():
     global model
+
     if model is None:
         model = YOLO(MODEL_PATH)
+
     return model
+
 
 ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "webp"}
 
@@ -38,6 +59,67 @@ def allowed_file(filename):
         "." in filename
         and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
     )
+
+
+def prepare_image(input_path, output_path):
+    """Resize large images before YOLO inference."""
+
+    with Image.open(input_path) as image:
+        image = ImageOps.exif_transpose(image)
+        image = image.convert("RGB")
+
+        # Limit image dimensions to reduce memory usage
+        image.thumbnail((1280, 1280))
+
+        image.save(
+            output_path,
+            format="JPEG",
+            quality=85,
+            optimize=True
+        )
+
+
+def run_detection(input_path, output_path):
+    """Run YOLO detection and release temporary memory."""
+
+    predictions = None
+    result = None
+    detections = []
+
+    try:
+        yolo_model = get_model()
+
+        predictions = yolo_model.predict(
+            source=input_path,
+            conf=0.50,
+            imgsz=320,
+            device="cpu",
+            max_det=20,
+            verbose=False
+        )
+
+        result = predictions[0]
+
+        # Save image with bounding boxes
+        result.save(filename=output_path)
+
+        # Extract detection information
+        for box in result.boxes:
+            class_id = int(box.cls[0].item())
+            confidence = float(box.conf[0].item())
+
+            detections.append({
+                "class_name": yolo_model.names[class_id],
+                "confidence": round(confidence * 100, 2)
+            })
+
+        return detections
+
+    finally:
+        # Release temporary prediction objects
+        result = None
+        predictions = None
+        gc.collect()
 
 
 @app.route("/", methods=["GET", "POST"])
@@ -65,60 +147,42 @@ def index():
                 error="Please upload a JPG, JPEG, PNG or WEBP image."
             )
 
-       
+        unique_id = uuid.uuid4().hex
+
         try:
             original_name = secure_filename(file.filename)
             extension = original_name.rsplit(".", 1)[1].lower()
 
-            unique_name = f"{uuid.uuid4().hex}.{extension}"
+            unique_name = f"{unique_id}.{extension}"
 
             upload_path = os.path.join(
                 UPLOAD_FOLDER,
                 unique_name
             )
 
-            file.save(upload_path)
-
-            # Run object detection
-            yolo_model = get_model()
-
-            predictions = yolo_model.predict(
-                source=upload_path,
-                conf=0.50,
-                imgsz=416,
-                device="cpu",
-                verbose=False
+            inference_path = os.path.join(
+                UPLOAD_FOLDER,
+                f"inference_{unique_id}.jpg"
             )
 
-            result = predictions[0]
-
-            # Draw bounding boxes
-            plotted_image = result.plot()
-
-            output_image = Image.fromarray(
-                plotted_image[:, :, ::-1]
-            )
-
-            result_name = f"result_{uuid.uuid4().hex}.jpg"
+            result_name = f"result_{unique_id}.jpg"
 
             result_path = os.path.join(
                 RESULT_FOLDER,
                 result_name
             )
 
-            output_image.save(result_path, format="JPEG")
+            # Save original uploaded image
+            file.save(upload_path)
 
-            # Extract detection results
-            detections = []
+            # Prepare smaller image for inference
+            prepare_image(upload_path, inference_path)
 
-            for box in result.boxes:
-                class_id = int(box.cls[0].item())
-                confidence = float(box.conf[0].item())
-
-                detections.append({
-                    "class_name": yolo_model.names[class_id],
-                    "confidence": round(confidence * 100, 2)
-                })
+            # Run object detection
+            detections = run_detection(
+                inference_path,
+                result_path
+            )
 
             return render_template(
                 "result.html",
@@ -142,7 +206,16 @@ def index():
                 error=f"Detection failed: {str(e)}"
             )
 
+        finally:
+            # Remove temporary inference image
+            if "inference_path" in locals():
+                if os.path.exists(inference_path):
+                    os.remove(inference_path)
+
+            gc.collect()
 
     return render_template("index.html")
+
+
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=False)
